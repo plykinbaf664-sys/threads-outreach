@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "outreach": "node reports/outreach-session-20261203.mjs"
+    "outreach": "node reports/outreach-session-20261203.mjs",
+    "traffic:ingest": "node scripts/traffic-hub.mjs"
   },
   "dependencies": {
     "@bintangtimurlangit/threads-mcp": "^0.2.0",
