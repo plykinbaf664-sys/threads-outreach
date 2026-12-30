@@ -1,12 +1,16 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { handle, ownHandle } from '../lib/outreach.mjs';
+import { createJson, IntakeError, readBoundedJson } from './traffic-spool.mjs';
 
 const maxBatch = 25;
 const maxBytes = 128 * 1024;
 const maxReceiptBytes = 128 * 1024;
+const maxSpoolBytes = 2 * 1024 * 1024;
+const maxSpoolBatches = 8;
+const maxLocalReceiptBytes = 4096;
 const emptyBatchBytes = Buffer.byteLength('{"events":[]}');
 const signalCodes = new Set([
   'consulting_need', 'education_need', 'partnership_offer', 'request_contact', 'do_not_contact',
@@ -14,14 +18,15 @@ const signalCodes = new Set([
 const digest = value => createHash('sha256').update(value).digest('hex');
 const statuses = ['accepted', 'exception', 'suppressed', 'conflict'];
 
-class IntakeError extends Error {}
+
 
 function permalink(value) {
   const match = typeof value === 'string' &&
     /^https:\/\/(?:www\.)?threads\.(?:com|net)\/@([\w.]+)\/post\/([\w-]+)\/?$/.exec(value);
   if (!match || match[0] !== value || value.length > 2048) return;
   const author = handle(match[1]);
-  return { author, post: match[2], url: 'https://www.threads.com/@' + author + '/post/' + match[2] };
+  const url = 'https://www.threads.com/@' + author + '/post/' + match[2];
+  if (url.length <= 2048) return { author, post: match[2], url };
 }
 
 function sourceTime(value) {
@@ -32,6 +37,25 @@ function sourceTime(value) {
   if (!Number.isFinite(midnight.getTime()) || !midnight.toISOString().startsWith(day[1])) return;
   const time = new Date(value).toISOString();
   if (time.length === 24 && !time.startsWith('0000')) return time;
+}
+
+function validSignal(signal) {
+  const quote = signal?.quote;
+  return signalCodes.has(signal?.code) && typeof quote === 'string' && quote.trim() && quote === quote.trim() &&
+    [...quote].length <= 500 && !/[\x00-\x1f\x7f]/.test(quote) && quote.isWellFormed();
+}
+
+function observation(link, observedAt, signals) {
+  return {
+    schemaVersion: 1,
+    eventId: 'threads-post-' + digest(link.post),
+    channel: 'threads',
+    subjectId: 'threads-handle-' + digest(link.author),
+    observedAt,
+    evidenceUrl: link.url,
+    signals,
+    verified: [],
+  };
 }
 
 export function prepareObservations(kind, artifact, evidence = []) {
@@ -72,25 +96,14 @@ export function prepareObservations(kind, artifact, evidence = []) {
     }
     for (const signal of entry.signals) {
       const quote = signal?.quote;
-      if (!signalCodes.has(signal?.code) || typeof quote !== 'string' || !quote.trim() || quote !== quote.trim() ||
-          [...quote].length > 500 || /[\x00-\x1f\x7f]/.test(quote) || !quote.isWellFormed() ||
-          !source.sourceText.includes(quote)) {
+      if (!validSignal(signal) || !source.sourceText.includes(quote)) {
         throw new IntakeError('Invalid evidence signal. Use a permitted code and an exact source excerpt.');
       }
       source.signals.push({ code: signal.code, quote });
     }
     reviewed.add(link.post);
   }
-  const events = [...sources.values()].map(({ link, observedAt, signals }) => ({
-    schemaVersion: 1,
-    eventId: 'threads-post-' + digest(link.post),
-    channel: 'threads',
-    subjectId: 'threads-handle-' + digest(link.author),
-    observedAt,
-    evidenceUrl: link.url,
-    signals,
-    verified: [],
-  }));
+  const events = [...sources.values()].map(({ link, observedAt, signals }) => observation(link, observedAt, signals));
   return { events, skipped, duplicates };
 }
 
@@ -151,8 +164,12 @@ async function readReceipt(response) {
   }
 }
 
+function batchBody(rows) {
+  return '{"events":[' + rows.join(',') + ']}';
+}
+
 async function uploadBatch(endpoint, token, rows) {
-  const body = '{"events":[' + rows.join(',') + ']}';
+  const body = batchBody(rows);
   const eventIds = rows.map(row => JSON.parse(row).eventId);
   for (let attempt = 1; attempt <= 3; attempt++) {
     const response = await fetch(endpoint, {
@@ -215,26 +232,124 @@ async function readJson(path) {
   catch { throw new IntakeError('Unable to read an outreach artifact or evidence file as JSON.'); }
 }
 
+function spoolDigest(origin, batches) {
+  return digest(JSON.stringify([origin, batches]));
+}
+
+async function prepareSpool(path, batches) {
+  if (!batches.length || batches.length > maxSpoolBatches) {
+    throw new IntakeError('Select observations for one to eight upload batches.');
+  }
+  const origin = uploadEndpoint(process.env.TRAFFIC_HUB_ORIGIN).origin;
+  const spool = { version: 1, origin, batches, digest: spoolDigest(origin, batches) };
+  if (!await createJson(path, spool, maxSpoolBytes)) {
+    throw new IntakeError('A Traffic Hub spool already exists at the selected path.');
+  }
+}
+
+async function readSpool(path) {
+  const spool = await readBoundedJson(path, maxSpoolBytes);
+  try {
+    const { version, origin, batches } = spool;
+    if (version !== 1 || uploadEndpoint(origin).origin !== origin ||
+        !Array.isArray(batches) || !batches.length || batches.length > maxSpoolBatches ||
+        spool.digest !== spoolDigest(origin, batches)) throw new Error();
+    const eventIds = new Set();
+    let withSignals = 0;
+    for (const rows of batches) {
+      if (!Array.isArray(rows) || !rows.length || rows.length > maxBatch ||
+          rows.some(row => typeof row !== 'string') || Buffer.byteLength(batchBody(rows)) > maxBytes) throw new Error();
+      for (const row of rows) {
+        const event = JSON.parse(row);
+        const link = permalink(event.evidenceUrl);
+        const observedAt = sourceTime(event.observedAt);
+        const signals = event.signals;
+        if (!link || link.author === ownHandle || !observedAt || eventIds.has(event.eventId) ||
+            !Array.isArray(signals) || signals.length > 12 || !signals.every(validSignal) ||
+            !isDeepStrictEqual(event, observation(link, observedAt, signals.map(({ code, quote }) => ({ code, quote }))))) {
+          throw new Error();
+        }
+        eventIds.add(event.eventId);
+        if (signals.length) withSignals++;
+      }
+    }
+    return { spool, summary: { events: eventIds.size, batches: batches.length, withSignals } };
+  } catch {
+    throw new IntakeError('Invalid Traffic Hub spool. Use the original prepared file.');
+  }
+}
+
+async function localReceipt(path, fingerprint, summary) {
+  const receipt = await readBoundedJson(path, maxLocalReceiptBytes, true);
+  if (receipt === undefined) return;
+  const { digest: previousDigest, ...result } = receipt ?? {};
+  const keys = [...statuses, 'replayed'];
+  const numbers = keys.map(key => result[key]);
+  const { completedBatches, conflictRows } = result;
+  if (previousDigest !== fingerprint || completedBatches !== summary.batches ||
+      !numbers.every(count => Number.isSafeInteger(count) && count >= 0 && count <= summary.events) ||
+      statuses.reduce((sum, status) => sum + result[status], 0) !== summary.events ||
+      result.replayed > summary.events - result.conflict ||
+      !Array.isArray(conflictRows) || conflictRows.length !== result.conflict ||
+      conflictRows.some((row, index) => !Number.isSafeInteger(row) || row < 1 || row > summary.events ||
+        (index > 0 && row <= conflictRows[index - 1]))) {
+    throw new IntakeError('Invalid local Traffic Hub receipt for the selected spool.');
+  }
+  return { ...Object.fromEntries(keys.map(key => [key, result[key]])), completedBatches, conflictRows };
+}
+
+async function processSpool(path, upload) {
+  const { spool, summary } = await readSpool(path);
+  const receiptPath = path + '.receipt.json';
+  let result = await localReceipt(receiptPath, spool.digest, summary);
+  if (upload && !result) {
+    if (uploadEndpoint(process.env.TRAFFIC_HUB_ORIGIN).origin !== spool.origin) {
+      throw new IntakeError('TRAFFIC_HUB_ORIGIN must match the prepared spool.');
+    }
+    result = await uploadObservations(spool.batches);
+    if (result.error) result.error = result.error.replace('using the original files', 'using this spool');
+    else if (!await createJson(receiptPath, { digest: spool.digest, ...result }, maxLocalReceiptBytes)) {
+      result = await localReceipt(receiptPath, spool.digest, summary);
+      if (!result) throw new IntakeError('Traffic Hub receipt disappeared. Retry using this spool.');
+    }
+  }
+  const status = !result || result.error ? 'pending' : result.conflict ? 'conflict' : 'complete';
+  if (upload && status !== 'complete') process.exitCode = 1;
+  console.log(JSON.stringify({ mode: upload ? 'spool-upload' : 'spool-preview', status, ...summary, ...result }));
+}
+
 async function main() {
-  const usage = 'Usage: node scripts/traffic-hub.mjs (--candidates FILE | --qualified FILE) [--evidence FILE] [--upload]';
+  const usage = 'Usage: node scripts/traffic-hub.mjs (--candidates FILE | --qualified FILE) [--evidence FILE] [--upload | --prepare FILE]\n' +
+    '       node scripts/traffic-hub.mjs --spool FILE [--upload]';
   let values;
   try {
     ({ values } = parseArgs({ options: {
       candidates: { type: 'string' }, qualified: { type: 'string' }, evidence: { type: 'string' },
+      prepare: { type: 'string' }, spool: { type: 'string' },
       upload: { type: 'boolean' }, help: { type: 'boolean' },
     } }));
   } catch { throw new IntakeError(usage); }
   if (values.help) { console.log(usage); return; }
-  if (Boolean(values.candidates) === Boolean(values.qualified)) throw new IntakeError(usage);
+  if (values.spool !== undefined) {
+    if (!values.spool || ['candidates', 'qualified', 'evidence', 'prepare'].some(key => values[key] !== undefined)) {
+      throw new IntakeError(usage);
+    }
+    await processSpool(values.spool, values.upload);
+    return;
+  }
+  if (Boolean(values.candidates) === Boolean(values.qualified) ||
+      values.prepare !== undefined && (!values.prepare || values.upload)) throw new IntakeError(usage);
   const kind = values.candidates ? 'candidates' : 'qualified';
-  const { events, skipped, duplicates } = prepareObservations(kind, await readJson(values[kind]),
-    values.evidence === undefined ? [] : await readJson(values.evidence));
+  const readInput = values.prepare ? path => readBoundedJson(path, maxSpoolBytes) : readJson;
+  const { events, skipped, duplicates } = prepareObservations(kind, await readInput(values[kind]),
+    values.evidence === undefined ? [] : await readInput(values.evidence));
   const batches = observationBatches(events);
   const summary = {
-    mode: values.upload ? 'upload' : 'preview',
+    mode: values.prepare ? 'prepare' : values.upload ? 'upload' : 'preview',
     events: events.length, skipped, duplicates, batches: batches.length,
     withSignals: events.filter(event => event.signals.length).length,
   };
+  if (values.prepare) await prepareSpool(values.prepare, batches);
   if (values.upload && batches.length) {
     Object.assign(summary, await uploadObservations(batches));
     if (summary.error || summary.conflict) process.exitCode = 1;
